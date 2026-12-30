@@ -33,6 +33,7 @@ string(TOUPPER ${SOC_TYPE_COMPILE_OPTION} SOC_TYPE_COMPILE_OPTION)
 message(STATUS "CANN: SOC_VERSION =  ${SOC_VERSION}")
 option(USE_ACL_GRAPH "Enable CANN graph execution (ACL graph mode)" OFF)
 option(GGML_CANN_CUSTOM_KERNELS "Build AscendC custom kernels for the CANN backend" ON)
+option(GGML_CANN_HCCL "Use Huawei Collective Communication Library (HCCL)" ON)
 
 if(USE_ACL_GRAPH AND (SOC_TYPE_MAJOR_SN STREQUAL "310P" OR SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P"))
     message(FATAL_ERROR
@@ -148,6 +149,47 @@ if (CANN_INSTALL_DIR)
         message(STATUS "CANN: USE_ACL_GRAPH is enabled.")
     else()
         message(STATUS "CANN: USE_ACL_GRAPH is disabled.")
+    endif()
+
+    if (GGML_CANN_HCCL AND NOT SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P")
+        unset(HCCL_LIBRARY CACHE)
+        unset(GGML_CANN_HCCL_API_OK CACHE)
+        find_library(HCCL_LIBRARY NAMES hccl PATHS "${CANN_INSTALL_DIR}/lib64" NO_DEFAULT_PATH)
+        if (HCCL_LIBRARY AND EXISTS "${CANN_INSTALL_DIR}/include/hccl/hccl.h")
+            include(CheckCXXSourceCompiles)
+            set(_ggml_saved_req_includes "${CMAKE_REQUIRED_INCLUDES}")
+            set(_ggml_saved_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+            set(CMAKE_REQUIRED_INCLUDES ${CANN_INCLUDE_DIRS})
+            set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+            check_cxx_source_compiles("
+                #include <hccl/hccl.h>
+                int main() {
+                    HcclComm c = nullptr;
+                    int32_t d = 0;
+                    (void) HcclCommInitAll(1, &d, &c);
+                    (void) HcclAllReduce(nullptr, nullptr, 1, HCCL_DATA_TYPE_FP32, HCCL_REDUCE_SUM, c, nullptr);
+                    (void) HcclAllReduce(nullptr, nullptr, 1, HCCL_DATA_TYPE_FP16, HCCL_REDUCE_SUM, c, nullptr);
+                    (void) HcclAllReduce(nullptr, nullptr, 1, HCCL_DATA_TYPE_BFP16, HCCL_REDUCE_SUM, c, nullptr);
+                    (void) HcclCommDestroy(c);
+                    (void) HcclGetErrorString(HCCL_SUCCESS);
+                    return 0;
+                }" GGML_CANN_HCCL_API_OK)
+            set(CMAKE_REQUIRED_INCLUDES "${_ggml_saved_req_includes}")
+            if (_ggml_saved_try_compile_type)
+                set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_ggml_saved_try_compile_type}")
+            else()
+                unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+            endif()
+        endif()
+        if (HCCL_LIBRARY AND GGML_CANN_HCCL_API_OK)
+            target_compile_definitions(ggml-cann PRIVATE GGML_USE_HCCL)
+            target_link_libraries(ggml-cann PRIVATE ${HCCL_LIBRARY})
+            message(STATUS "CANN: HCCL is enabled (${HCCL_LIBRARY})")
+        else()
+            message(STATUS "CANN: HCCL not found or unsupported in ${CANN_INSTALL_DIR}, multi-NPU AllReduce will fall back to generic")
+        endif()
+    elseif (GGML_CANN_HCCL)
+        message(STATUS "CANN: HCCL is disabled for ${SOC_TYPE}")
     endif()
 
     message(STATUS "CANN: CANN_INCLUDE_DIRS =  ${CANN_INCLUDE_DIRS}")
