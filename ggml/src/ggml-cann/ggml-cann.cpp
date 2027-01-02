@@ -31,16 +31,23 @@
 
 #include <acl/acl.h>
 #include <aclnnop/aclnn_trans_matmul_weight.h>
+#ifdef GGML_USE_HCCL
+#    include <hccl/hccl.h>
+#endif
 #include <stdarg.h>
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -3122,10 +3129,344 @@ static ggml_backend_dev_t ggml_backend_cann_reg_get_device(ggml_backend_reg_t re
     return ctx->devices[index];
 }
 
+#ifdef GGML_USE_HCCL
+#define HCCL_CHECK(stmt)                                                                       \
+    do {                                                                                       \
+        HcclResult err_code = (stmt);                                                          \
+        if (err_code != HCCL_SUCCESS) {                                                        \
+            ggml_cann_error(#stmt, __func__, __FILE__, __LINE__, HcclGetErrorString(err_code)); \
+        }                                                                                      \
+    } while (0)
+
+static bool ggml_cann_soc_supports_bf16_hccl(const std::string & soc_name) {
+    // bare "Ascend910B" is gen-1 Ascend 910 without BF16; match full Atlas A2 / A3 SKUs only
+    static const std::unordered_set<std::string> bf16_socs = {
+        "Ascend910B1", "Ascend910B2", "Ascend910B2C", "Ascend910B3", "Ascend910B4", "Ascend910B4-1",
+        "Ascend910_9362", "Ascend910_9363", "Ascend910_9372", "Ascend910_9381", "Ascend910_9382",
+        "Ascend910_9391", "Ascend910_9392",
+    };
+    return bf16_socs.find(soc_name) != bf16_socs.end();
+}
+
+static bool ggml_cann_checked_nelements(const ggml_tensor * t, int64_t * out_ne) {
+    int64_t ne = 1;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] < 0) {
+            return false;
+        }
+        if (t->ne[d] == 0) {
+            *out_ne = 0;
+            return true;
+        }
+        if (ne > INT64_MAX / t->ne[d]) {
+            return false;
+        }
+        ne *= t->ne[d];
+    }
+    *out_ne = ne;
+    return true;
+}
+
+struct ggml_backend_cann_comm_context {
+    std::vector<int>         dev_ids;
+    std::vector<aclrtStream> streams;
+    std::vector<HcclComm>    comms;
+    bool                     supports_bf16 = false;
+
+    // persistent per-rank workers: HCCL blocks on first call unless all ranks enter concurrently
+    std::vector<std::thread> workers;
+    std::mutex               submit_mtx;
+    std::mutex               mtx;
+    std::condition_variable  cv_work;
+    std::condition_variable  cv_done;
+    uint64_t                 gen           = 0;
+    size_t                   pending       = 0;
+    size_t                   ready_count   = 0;
+    bool                     bind_failed   = false;
+    int                      failed_device = -1;
+    aclError                 failed_rc     = ACL_SUCCESS;
+    bool                     stop          = false;
+
+    ggml_tensor ** cur_tensors = nullptr;
+    uint64_t       cur_count   = 0;
+    HcclDataType   cur_dtype   = HCCL_DATA_TYPE_FP32;
+
+    bool start_workers() {
+        const size_t n = dev_ids.size();
+        workers.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            workers.emplace_back([this, i, n]() {
+                aclError bind_rc = aclrtSetDevice(dev_ids[i]);
+                if (bind_rc == ACL_SUCCESS) {
+                    g_current_cann_device = dev_ids[i];
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    if (bind_rc != ACL_SUCCESS && !bind_failed) {
+                        bind_failed   = true;
+                        failed_device = dev_ids[i];
+                        failed_rc     = bind_rc;
+                    }
+                    if (++ready_count == n) {
+                        cv_done.notify_one();
+                    }
+                }
+                if (bind_rc != ACL_SUCCESS) {
+                    return;
+                }
+
+                uint64_t local_gen = 0;
+                while (true) {
+                    {
+                        std::unique_lock<std::mutex> lock(mtx);
+                        cv_work.wait(lock, [&]() { return stop || gen != local_gen; });
+                        if (stop) {
+                            return;
+                        }
+                        local_gen = gen;
+                    }
+
+                    ggml_tensor * t = cur_tensors[i];
+                    if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        const size_t nbytes = ggml_nbytes(t);
+                        ACL_CHECK(aclrtMemsetAsync(t->data, nbytes, 0, nbytes, streams[i]));
+                    }
+                    HCCL_CHECK(HcclAllReduce(
+                        t->data, t->data, cur_count, cur_dtype, HCCL_REDUCE_SUM, comms[i], streams[i]));
+
+                    {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        if (--pending == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_done.wait(lock, [&]() { return ready_count == n; });
+        return !bind_failed;
+    }
+
+    void stop_workers() {
+        if (workers.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (std::thread & w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+        workers.clear();
+    }
+
+    // callers must not have in-flight submissions when destroying the communicator
+    ~ggml_backend_cann_comm_context() {
+        stop_workers();
+        for (size_t i = 0; i < streams.size(); ++i) {
+            ggml_cann_set_device(dev_ids[i]);
+            ACL_CHECK(aclrtSynchronizeStream(streams[i]));
+        }
+        for (size_t i = 0; i < comms.size(); ++i) {
+            if (comms[i] != nullptr) {
+                ggml_cann_set_device(dev_ids[i]);
+                HcclResult rc = HcclCommDestroy(comms[i]);
+                if (rc != HCCL_SUCCESS) {
+                    GGML_LOG_WARN("%s: HcclCommDestroy failed on device %d (%s)\n",
+                                  __func__, dev_ids[i], HcclGetErrorString(rc));
+                }
+            }
+        }
+        // HCCL destroy may change ACL current device without updating thread-local cache
+        g_current_cann_device = -1;
+    }
+};
+
+static void * ggml_backend_cann_comm_init(ggml_backend_t * backends, size_t n_backends) {
+    if (backends == nullptr || n_backends < 2 || n_backends > GGML_CANN_MAX_DEVICES) {
+        return nullptr;
+    }
+
+    if (auto env = get_env_as_lowercase("GGML_CANN_ALLREDUCE")) {
+        if (*env == "none") {
+            return nullptr;
+        }
+        if (*env != "hccl") {
+            GGML_LOG_WARN("%s: unknown GGML_CANN_ALLREDUCE value '%s', falling back to generic\n",
+                          __func__, env->c_str());
+            return nullptr;
+        }
+    }
+
+    std::unique_ptr<ggml_backend_cann_comm_context> ctx(new ggml_backend_cann_comm_context());
+    ctx->dev_ids.reserve(n_backends);
+    ctx->streams.reserve(n_backends);
+    ctx->supports_bf16 = true;
+
+    for (size_t i = 0; i < n_backends; ++i) {
+        if (!ggml_backend_is_cann(backends[i])) {
+            return nullptr;
+        }
+        ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backends[i]->context;
+        for (int prev : ctx->dev_ids) {
+            if (prev == cann_ctx->device) {
+                GGML_LOG_WARN("%s: duplicate CANN device %d, falling back to generic\n",
+                              __func__, cann_ctx->device);
+                return nullptr;
+            }
+        }
+        ctx->dev_ids.push_back(cann_ctx->device);
+        ctx->supports_bf16 = ctx->supports_bf16 && ggml_cann_soc_supports_bf16_hccl(cann_ctx->description);
+    }
+
+    // create rank streams on the caller thread before HCCL init and worker startup
+    for (size_t i = 0; i < n_backends; ++i) {
+        ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backends[i]->context;
+        ggml_cann_set_device(ctx->dev_ids[i]);
+        ctx->streams.push_back(cann_ctx->stream());
+    }
+
+    ctx->comms.resize(n_backends, nullptr);
+    HcclResult rc = HcclCommInitAll((uint32_t) n_backends, ctx->dev_ids.data(), ctx->comms.data());
+    g_current_cann_device = -1;
+    if (rc != HCCL_SUCCESS) {
+        GGML_LOG_WARN("%s: HcclCommInitAll failed (%s), falling back to generic\n",
+                      __func__, HcclGetErrorString(rc));
+        // HcclCommInitAll only guarantees valid communicator handles on HCCL_SUCCESS
+        ctx->comms.clear();
+        return nullptr;
+    }
+
+    try {
+        if (!ctx->start_workers()) {
+            GGML_LOG_WARN("%s: HCCL worker failed to bind device %d (aclError=%d), falling back to generic\n",
+                          __func__, ctx->failed_device, (int) ctx->failed_rc);
+            return nullptr;
+        }
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("%s: failed to start HCCL worker threads (%s), falling back to generic\n",
+                      __func__, e.what());
+        return nullptr;
+    }
+
+    return ctx.release();
+}
+
+static void ggml_backend_cann_comm_free(void * comm_ctx_v) {
+    if (comm_ctx_v == nullptr) {
+        return;
+    }
+    delete static_cast<ggml_backend_cann_comm_context *>(comm_ctx_v);
+}
+
+static bool ggml_backend_cann_comm_allreduce_tensor(void * comm_ctx_v, ggml_tensor ** tensors) {
+    if (comm_ctx_v == nullptr || tensors == nullptr || tensors[0] == nullptr) {
+        return false;
+    }
+
+    auto * comm_ctx = static_cast<ggml_backend_cann_comm_context *>(comm_ctx_v);
+
+    const ggml_type type = tensors[0]->type;
+    HcclDataType    hccl_type;
+    switch (type) {
+        case GGML_TYPE_F32:
+            hccl_type = HCCL_DATA_TYPE_FP32;
+            break;
+        case GGML_TYPE_F16:
+            hccl_type = HCCL_DATA_TYPE_FP16;
+            break;
+        case GGML_TYPE_BF16:
+            if (!comm_ctx->supports_bf16) {
+                return false;
+            }
+            hccl_type = HCCL_DATA_TYPE_BFP16;
+            break;
+        default:
+            return false;
+    }
+
+    int64_t ne = 0;
+    if (!ggml_cann_checked_nelements(tensors[0], &ne)) {
+        return false;
+    }
+    const size_t type_size = ggml_type_size(type);
+    if ((uint64_t) ne > SIZE_MAX / type_size) {
+        return false;
+    }
+    const size_t expected_nbytes = (size_t) ne * type_size;
+
+    const size_t n_backends = comm_ctx->dev_ids.size();
+    for (size_t i = 0; i < n_backends; ++i) {
+        if (tensors[i] == nullptr) {
+            return false;
+        }
+        if (ne > 0 && tensors[i]->data == nullptr) {
+            return false;
+        }
+        int64_t rank_ne = 0;
+        if (tensors[i]->type != type || !ggml_cann_checked_nelements(tensors[i], &rank_ne) || rank_ne != ne ||
+            ggml_nbytes(tensors[i]) != expected_nbytes) {
+            return false;
+        }
+        if (!ggml_is_contiguous(tensors[i])) {
+            return false;
+        }
+        ggml_backend_buffer_t buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+        if (buf == nullptr || !ggml_backend_buft_is_cann(buf->buft)) {
+            return false;
+        }
+        auto * buft_ctx = (ggml_backend_cann_buffer_type_context *) buf->buft->context;
+        if (buft_ctx->device != comm_ctx->dev_ids[i]) {
+            return false;
+        }
+    }
+
+    if (ne == 0) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> submit_lock(comm_ctx->submit_mtx);
+    {
+        std::lock_guard<std::mutex> lock(comm_ctx->mtx);
+        GGML_ASSERT(comm_ctx->pending == 0);
+        comm_ctx->cur_tensors = tensors;
+        comm_ctx->cur_count   = (uint64_t) ne;
+        comm_ctx->cur_dtype   = hccl_type;
+        comm_ctx->pending     = n_backends;
+        comm_ctx->gen++;
+    }
+    comm_ctx->cv_work.notify_all();
+
+    {
+        std::unique_lock<std::mutex> lock(comm_ctx->mtx);
+        comm_ctx->cv_done.wait(lock, [&]() { return comm_ctx->pending == 0; });
+    }
+
+    return true;
+}
+#endif // GGML_USE_HCCL
+
 static void * ggml_backend_cann_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#ifdef GGML_USE_HCCL
+    if (strcmp(name, "ggml_backend_comm_init") == 0) {
+        return (void *) ggml_backend_cann_comm_init;
+    }
+    if (strcmp(name, "ggml_backend_comm_free") == 0) {
+        return (void *) ggml_backend_cann_comm_free;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+        return (void *) ggml_backend_cann_comm_allreduce_tensor;
+    }
+#else
     GGML_UNUSED(name);
-    // reserved for future use
+#endif
     return nullptr;
 }
 

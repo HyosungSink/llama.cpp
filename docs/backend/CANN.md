@@ -288,7 +288,8 @@ cmake --build build --config release
     | Device selection | Parameter                              |
     |:----------------:|:--------------------------------------:|
     | Single device    | --split-mode none --main-gpu DEVICE_ID |
-    | Multiple devices | --split-mode layer (default)           |
+    | Multiple devices (pipeline) | --split-mode layer (default) |
+    | Multiple devices (tensor parallel) | --split-mode tensor |
 
     Examples:
 
@@ -298,11 +299,19 @@ cmake --build build --config release
     ./build/bin/llama-cli -m path_to_model -p "Building a website can be done in 10 simple steps:" -n 400 -e -ngl 33 -sm none -mg 0
     ```
 
-    - Use multiple devices:
+    - Use multiple devices (layer split):
 
     ```sh
     ./build/bin/llama-cli -m path_to_model -p "Building a website can be done in 10 simple steps:" -n 400 -e -ngl 33 -sm layer
     ```
+
+    - Use multiple devices (tensor parallel with HCCL AllReduce; set `GGML_CANN_ACL_GRAPH=off` if built with `USE_ACL_GRAPH=ON`):
+
+    ```sh
+    GGML_CANN_ACL_GRAPH=off ./build/bin/llama-cli -m path_to_model -p "Building a website can be done in 10 simple steps:" -n 400 -e -ngl 33 -sm tensor --device CANN0,CANN1
+    ```
+
+    See [multi-gpu.md](../multi-gpu.md#4-tensor-parallelism-experimental) for `--split-mode tensor` requirements (Flash Attention, non-quantized KV cache, and supported architectures). HCCL support is controlled by the CMake option `GGML_CANN_HCCL` (default `ON`, detected at configure time by locating `libhccl.so` and compiling a header-only check against `hccl/hccl.h`; requires CANN 8.0+ at build/run time). HCCL is disabled on `ascend310p` (where `--split-mode tensor` is also unsupported because Flash Attention is not available on 310P); when HCCL is absent or disabled on supported devices, collective reductions fall back to the generic meta-backend AllReduce. Native HCCL AllReduce runs in the tensor's own precision (`F32` and `F16` on all HCCL-capable devices, plus `BF16` on allowlisted Atlas A2 `Ascend910B1`-`Ascend910B4` and Atlas A3 `Ascend910_93xx` SKUs; hardware-tested on `Ascend910B2`).
 
 ### **GitHub contribution**:
 Please add the **[CANN]** prefix/tag in issues/PRs titles to help the CANN-team check/address them without delay.
@@ -361,3 +370,12 @@ Enable operator fusion during computation, default is false. This option fuses c
 ### GGML_CANN_NO_PINNED
 
 Disable pinned (host-locked) host buffers. When it is set (any value), `aclrtMallocHost` is not called: the CANN host buffer type allocates regular CPU memory instead and the backend reports no `host_buffer` capability, so host-side staging uses pageable memory. Use it when pinned host allocation fails, or when the pinned memory is needed by other processes on the host.
+
+### GGML_CANN_ALLREDUCE
+
+Select the multi-NPU AllReduce implementation used under `--split-mode tensor` when built with `GGML_CANN_HCCL=ON`:
+
+- `hccl` (default when unset): Use native HCCL AllReduce for contiguous `F32`, `F16`, and (on allowlisted Atlas A2/A3 SKUs; hardware-tested on `Ascend910B2`) `BF16` tensors. Duplicate devices or unsupported dtypes (such as `BF16` on devices without HCCL `BF16` support) fall back to the generic meta-backend AllReduce when supported by the fallback ops (CANN `GGML_OP_FILL` for inactive ranks in the meta fallback is currently `F32`-only).
+- `none`: Disable native HCCL AllReduce and use the generic meta-backend fallback instead.
+
+Unknown values log a warning and fall back to the generic implementation.
